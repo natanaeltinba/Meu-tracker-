@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Tracker Pessoal — Consentimento Obrigatório</title>
+<meta name="description" content="App instalável para registrar sua própria localização — só com consentimento."/>
+<style>
+  :root{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;margin:0}
+  body{padding:16px;background:#0f1720;color:#e6eef8}
+  .card{background:#0b1220;padding:14px;border-radius:10px;margin-bottom:12px;box-shadow:0 6px 18px rgba(0,0,0,.6)}
+  h1{margin:0 0 8px 0;font-size:20px}
+  button{background:#06b6d4;border:none;padding:10px 12px;border-radius:8px;color:#022;cursor:pointer}
+  button[disabled]{opacity:.5;cursor:not-allowed}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+  small{color:#9fb0c8}
+  #list{max-height:300px;overflow:auto}
+  .item{padding:8px;border-bottom:1px solid rgba(255,255,255,.03)}
+  .danger{background:#4c1f1f}
+  .toggle{display:inline-flex;align-items:center;gap:8px}
+  .consent{background:#041627;padding:12px;border-radius:8px;margin-bottom:10px}
+  input[type="url"]{width:100%;padding:8px;border-radius:6px;border:1px solid rgba(255,255,255,.06);background:transparent;color:inherit}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Tracker Pessoal — Instalável</h1>
+    <small>Este app grava **apenas** quando quem usa dá consentimento. Leia e aceite antes de usar.</small>
+  </div>
+
+  <div class="card consent" id="consentBox">
+    <strong>Aviso de Consentimento (obrigatório)</strong>
+    <p style="margin:.4em 0">Ao usar este app você autoriza que este navegador acesse sua localização GPS. Os dados são armazenados localmente no seu aparelho. A opção “Enviar” só envia dados se você preencher um endpoint e confirmar envio.</p>
+    <div class="row">
+      <button id="btn-accept">Eu concordo — permitir GPS</button>
+      <button id="btn-decline" class="danger" style="background:#e11d48;color:#fff">Não concordo</button>
+    </div>
+  </div>
+
+  <div class="card" id="controls" style="display:none">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <div><strong>Controles</strong><div><small id="status">Pronto. Nenhum dado gravado.</small></div></div>
+      <div class="toggle"><label><input type="checkbox" id="autostart"> Autostart (pedir permissão ao abrir)</label></div>
+    </div>
+
+    <div class="row" style="margin-top:10px">
+      <button id="btn-record">Registrar posição (uma vez)</button>
+      <button id="btn-start">Iniciar rastreio (a cada 30s)</button>
+      <button id="btn-stop" disabled>Parar rastreio</button>
+      <button id="btn-export">Exportar CSV</button>
+      <button id="btn-clear" style="background:#ef4444;color:#fff">Apagar histórico</button>
+    </div>
+
+    <div style="margin-top:10px">
+      <label>Endpoint de envio (opcional, deixe vazio para não enviar):</label>
+      <input id="sendEndpoint" type="url" placeholder="https://seu-servidor.com/collect">
+      <small>Se preencher, os registros serão enviados automaticamente ao endpoint após cada gravação. O servidor deve aceitar POST JSON.</small>
+      <div style="margin-top:8px"><button id="btn-sendnow">Enviar todo histórico agora</button></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Histórico</h3>
+    <div id="list"><small>Nenhum registro</small></div>
+  </div>
+
+<script>
+/*
+Tracker Pessoal com consentimento.
+Salvar localmente no localStorage. Enviar só se endpoint configurado.
+Browsers exigem interação do usuário para pedir permissão; autostart tenta pedir, mas o usuário sempre confirma.
+*/
+const LS_KEY = 'personal_tracker_v2';
+const consentBox = document.getElementById('consentBox');
+const btnAccept = document.getElementById('btn-accept');
+const btnDecline = document.getElementById('btn-decline');
+const controls = document.getElementById('controls');
+const statusEl = document.getElementById('status');
+const listEl = document.getElementById('list');
+
+const btnRecord = document.getElementById('btn-record');
+const btnStart = document.getElementById('btn-start');
+const btnStop = document.getElementById('btn-stop');
+const btnExport = document.getElementById('btn-export');
+const btnClear = document.getElementById('btn-clear');
+const sendInput = document.getElementById('sendEndpoint');
+const btnSendNow = document.getElementById('btn-sendnow');
+const autostartCheckbox = document.getElementById('autostart');
+
+let watchTimer = null;
+
+function load(){ try{ return JSON.parse(localStorage.getItem(LS_KEY)||'[]'); }catch(e){return [];} }
+function save(a){ localStorage.setItem(LS_KEY, JSON.stringify(a)); }
+function now(){ return new Date().toISOString(); }
+
+function renderList(){
+  const a = load();
+  if(a.length === 0){ listEl.innerHTML = '<small>Nenhum registro</small>'; statusEl.textContent = 'Pronto. Nenhum dado gravado.'; return; }
+  statusEl.textContent = `${a.length} ponto(s). Último: ${a[0].time}`;
+  listEl.innerHTML = a.map(it => `<div class="item"><strong>${it.time}</strong><div>Lat: ${it.lat.toFixed(6)} — Lon: ${it.lon.toFixed(6)} — ±${it.acc}m</div><div style="font-size:12px;color:#9fb0c8">${it.note||''}</div></div>`).join('');
+}
+
+async function getPos(){ 
+  if(!navigator.geolocation) throw new Error('Geolocalização não suportada.');
+  return new Promise((res,rej)=> navigator.geolocation.getCurrentPosition(res, rej, {enableHighAccuracy:true, timeout:20000}));
+}
+
+async function recordOnce(note){
+  try{
+    statusEl.textContent = 'Obtendo posição...';
+    const pos = await getPos();
+    const rec = { time: now(), lat: pos.coords.latitude, lon: pos.coords.longitude, acc: Math.round(pos.coords.accuracy), note: note||'' };
+    const a = load(); a.unshift(rec); save(a); renderList();
+    await maybeSend(rec);
+  }catch(e){
+    statusEl.textContent = 'Erro ao obter posição: ' + (e.message||e);
+    console.warn(e);
+  }
+}
+
+async function maybeSend(rec){
+  const url = (sendInput.value||'').trim();
+  if(!url) return;
+  // confirmação: peça ao usuário
+  const ok = confirm('Enviar este registro para o endpoint configurado? (apenas envie com consentimento explícito)');
+  if(!ok) return;
+  try{
+    await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(rec)});
+    console.log('Enviado');
+  }catch(e){
+    console.warn('Erro ao enviar', e);
+  }
+}
+
+btnAccept.addEventListener('click', ()=>{ 
+  consentBox.style.display = 'none'; 
+  controls.style.display = 'block';
+  // se autostart marcado, pedir agora
+  if(autostartCheckbox.checked){
+    // tentar solicitar permissão (a permissão pedida no getCurrentPosition aparecerá)
+    getPos().then(p=>{ 
+      // não salvar automatico sem intenção; apenas sinaliza permissão
+      statusEl.textContent = 'Permissão concedida.';
+    }).catch(e=>{
+      statusEl.textContent = 'Permissão ainda não concedida: ' + (e.message||'');
+    });
+  }
+});
+
+btnDecline.addEventListener('click', ()=>{
+  consentBox.innerHTML = '<strong>Você rejeitou o consentimento.</strong><p>Sem consentimento não é possível usar o GPS.</p>';
+  controls.style.display = 'none';
+});
+
+// controles
+btnRecord.addEventListener('click', ()=> recordOnce('manual'));
+btnStart.addEventListener('click', ()=>{
+  if(watchTimer) return;
+  watchTimer = setInterval(()=> recordOnce('autotrack'), 30000);
+  btnStart.disabled = true;
+  btnStop.disabled = false;
+  statusEl.textContent = 'Rastreando a cada 30s (salvo localmente).';
+});
+btnStop.addEventListener('click', ()=>{
+  if(watchTimer){ clearInterval(watchTimer); watchTimer=null; }
+  btnStart.disabled = false; btnStop.disabled = true;
+  statusEl.textContent = 'Rastreamento parado.';
+});
+btnClear.addEventListener('click', ()=>{
+  if(!confirm('Apagar todo histórico local no seu aparelho?')) return;
+  localStorage.removeItem(LS_KEY);
+  renderList();
+});
+btnExport.addEventListener('click', ()=>{
+  const a = load();
+  if(a.length === 0){ alert('Sem dados para exportar.'); return; }
+  const header = ['time','latitude','longitude','accuracy_m','note'];
+  const rows = a.map(r => [r.time, r.lat, r.lon, r.acc, (r.note||'')].map(c => `"${String(c).replace(/"/g,'""')}"`).join(','));
+  const csv = header.join(',') + '\n' + rows.join('\n');
+  const blob = new Blob([csv], {type:'text/csv;charset=utf-8;'});
+  const url = URL.createObjectURL(blob);
+  const ael = document.createElement('a'); ael.href = url; ael.download = 'meu-rastreador-'+(new Date().toISOString().slice(0,19).replace(/[:T]/g,'-'))+'.csv';
+  document.body.appendChild(ael); ael.click(); ael.remove(); URL.revokeObjectURL(url);
+});
+btnSendNow.addEventListener('click', async ()=>{
+  const url = (sendInput.value||'').trim();
+  if(!url){ alert('Preencha o endpoint primeiro.'); return; }
+  if(!confirm('Enviar todo o histórico agora? Apenas envie com consentimento explícito das pessoas cujos dados são estes.')) return;
+  const a = load();
+  for(const rec of a.slice().reverse()){
+    try{ await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(rec)}); }
+    catch(e){ console.warn('falha ao enviar',e); }
+  }
+  alert('Envio finalizado (tentativa).');
+});
+
+// inicializa
+renderList();
+
+// se quiser autostart pedir permissão logo que a pessoa aceitar consentimento,
+// isto é controlado no clique de aceitação (ver acima).
+</script>
+</body>
+</html>
